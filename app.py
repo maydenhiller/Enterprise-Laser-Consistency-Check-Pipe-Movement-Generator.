@@ -30,6 +30,9 @@ EXISTING = ["Polyken Tape", "Coal Tar", "RD6 Transition Tape"]
 REPAIR = ["PROTAL-7200", "DENSO 7200", "SPC 4888", "SPC 2831", "Aquawrap"]
 SLEEVES = ["Petro Sleeve", "B Sleeve", "Overlay", "Metal Band", "RD6 with Metal Band"]
 SURFACES = ["Bare pipe"] + EXISTING + REPAIR + SLEEVES + ["Other"]
+# Thickness filled in when a surface is picked and no thickness is typed (inches).
+# Everything else is left blank for the tech to enter.
+DEFAULT_THICK = {"Bare pipe": 0.0, "Polyken Tape": 0.0123}
 DEFAULT_SURFACE = {0: "Polyken Tape", 1: "Bare pipe", 2: "PROTAL-7200", 3: "PROTAL-7200"}
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
@@ -334,8 +337,9 @@ for p, tab in zip(profiles, tabs):
         default = a.selectbox("Everywhere not covered by a range below", SURFACES,
                               index=SURFACES.index(DEFAULT_SURFACE.get(p, "Bare pipe")),
                               key=f"surf_{p}")
-        default_thick = b.number_input("Thickness (in)", min_value=0.0, step=0.005,
-                                       format="%.3f", value=None, key=f"thick_{p}",
+        default_thick = b.number_input("Thickness (in)", min_value=0.0, step=0.001,
+                                       format="%.4f", value=DEFAULT_THICK.get(default),
+                                       key=f"thick_{p}_{default}",
                                        disabled=default == "Bare pipe")
         st.write("**Ranges** - add a row for each stretch that's different (a sleeve, a tape "
                  "cut, a repair coating). From and To are included; later rows win where "
@@ -349,8 +353,8 @@ for p, tab in zip(profiles, tabs):
                 "From": st.column_config.SelectboxColumn(options=ids, required=True),
                 "To": st.column_config.SelectboxColumn(options=ids, required=True),
                 "Surface": st.column_config.SelectboxColumn(options=SURFACES, required=True),
-                "Thickness (in)": st.column_config.NumberColumn(min_value=0.0, step=0.001,
-                                                                format="%.3f"),
+                "Thickness (in)": st.column_config.NumberColumn(min_value=0.0, step=0.0001,
+                                                                format="%.4f"),
             })
         # Start from what a re-uploaded file already holds, else the "everywhere" choice.
         prefill = {k: v for k, v in engine.existing_notes(cc, p).items() if v != ("", None)}
@@ -367,7 +371,8 @@ for p, tab in zip(profiles, tabs):
         for _, r in ranges.iterrows():
             if r["From"] in ids and r["To"] in ids and isinstance(r["Surface"], str):
                 i, j = sorted((ids.index(r["From"]), ids.index(r["To"])))
-                thick = None if pd.isna(r["Thickness (in)"]) else float(r["Thickness (in)"])
+                thick = DEFAULT_THICK.get(r["Surface"]) if pd.isna(r["Thickness (in)"]) \
+                    else float(r["Thickness (in)"])
                 for k in ids[i:j + 1]:
                     assigned[k] = (r["Surface"], thick)
 
@@ -389,17 +394,28 @@ for p, tab in zip(profiles, tabs):
             disabled=["Station", "Shots", "Max diff (in)"],
             column_config={
                 "Surface": st.column_config.SelectboxColumn(options=SURFACES, required=True),
-                "Thickness (in)": st.column_config.NumberColumn(min_value=0.0, step=0.001,
-                                                                format="%.3f"),
+                "Thickness (in)": st.column_config.NumberColumn(min_value=0.0, step=0.0001,
+                                                                format="%.4f"),
                 "Other notes": st.column_config.TextColumn(
                     help="Skid support, etc. 'no BS' leaves the station out of bending strain."),
                 "Max diff (in)": st.column_config.NumberColumn(
                     help="Largest difference between this station's shots. Limit 0.20 in."),
             })
         st.caption("Both shots at a station share one entry - the workbook copies #1's notes "
-                   "and thickness to #2 and #3.")
+                   "and thickness to #2 and #3. Bare pipe is always 0 and Polyken Tape fills in "
+                   "0.0123 when no thickness is typed; every other surface is left blank. If you "
+                   "change a station's surface here, a default thickness changes with it.")
         no_thick = []
-        for s, (_, r) in zip(build.stations, table.iterrows()):
+        for s, row0, (_, r) in zip(build.stations, rows, table.iterrows()):
+            if r["Surface"] != row0["Surface"]:
+                # Surface changed on this row: a thickness that was only the old surface's
+                # default goes with it; the new surface's default (or blank) takes its place.
+                t = r["Thickness (in)"]
+                if pd.isna(t) or t == DEFAULT_THICK.get(row0["Surface"]):
+                    r["Thickness (in)"] = DEFAULT_THICK.get(r["Surface"])
+            elif pd.isna(r["Thickness (in)"]) and r["Surface"] in DEFAULT_THICK:
+                r["Thickness (in)"] = DEFAULT_THICK[r["Surface"]]
+            r["Thickness (in)"] = float("nan") if r["Thickness (in)"] is None else r["Thickness (in)"]
             parts = (["GW"] if "'" not in s.station_id else []) + \
                     ([r["Surface"]] if r["Surface"] != "Other" else []) + \
                     [str(r["Other notes"] or "").strip()]
