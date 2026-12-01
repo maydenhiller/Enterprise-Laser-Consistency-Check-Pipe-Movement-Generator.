@@ -18,6 +18,7 @@ from __future__ import annotations
 import csv
 import io
 import math
+import statistics
 import re
 from collections import Counter
 from dataclasses import dataclass, field
@@ -30,7 +31,7 @@ from xlsx_patch import XlsxPatcher, column_letters
 
 # Bump whenever parsing or the Workbook/ParsedFile shape changes: the app passes it into
 # its cached loaders so Streamlit never serves objects built by older code.
-ENGINE_VERSION = 25
+ENGINE_VERSION = 26
 
 CONSISTENCY_SHEET = "Robotic Raw Data Input"
 MOVEMENT_SHEET = "Robotic Raw Data Average Input"
@@ -75,6 +76,7 @@ class Shot:
     profile_override: Optional[int] = None   # set when a whole file is one profile
     source: int = 0                          # which uploaded CSV the shot came from
     code: str = ""                           # Trimble code column (crews type the coating here)
+    setup: int = 0                           # which station setup in its file it was shot from
 
     @property
     def profile(self) -> Optional[int]:
@@ -92,6 +94,8 @@ class ParsedFile:
     errors: list
     warnings: list
     job: str = ""
+    setups: dict = field(default_factory=dict)   # setup number -> (name, N, E, Z) of its backsight
+    setup_names: dict = field(default_factory=dict)  # setup number -> benchmark/backsight name
 
 
 def canonical_station(text: str):
@@ -162,6 +166,7 @@ def parse_trimble_csv(data: bytes) -> ParsedFile:
     errors, warnings, shots, control, null_points, skipped = [], [], [], [], [], []
     null_elev = []
     units, job = None, ""
+    setup, setup_has_shots, setups, setup_names = 0, False, {}, {}
     for row in csv.reader(io.StringIO(text)):
         row = [c.strip() for c in row]
         if not row or not any(row):
@@ -195,10 +200,22 @@ def parse_trimble_csv(data: bytes) -> ParsedFile:
         n, e, z = coords
         if n == 0 and e == 0 and z == 0 or CONTROL_RE.search(name) and not SKIP_RE.search(name):
             control.append((name, n, e, z))
+            # Each benchmark (0,0,0) starts a new station setup; so does a backsight shot
+            # after pipe shots with no benchmark in between.
+            is_bm = math.hypot(n, e) < 1
+            if (is_bm and (setup_has_shots or setup in setups)) or \
+                    (not is_bm and setup_has_shots):
+                setup += 1
+                setup_has_shots = False
+            setup_names.setdefault(setup, name)
+            if not is_bm and setup not in setups:
+                setups[setup] = (name, n, e, z)
             continue
         station, counter, gw, dist, side = parse_name(name)
         shot = Shot(len(shots), name, n, e, z, station, counter, gw, dist, side)
         shot.code = row[4].strip() if len(row) > 4 else ""
+        shot.setup = setup
+        setup_has_shots = True
         shots.append(shot)
     if units and units.upper() not in ALLOWED_UNITS:
         errors.append(f"Job units are '{units}'. Jobs must be US Survey Feet.")
@@ -237,7 +254,7 @@ def parse_trimble_csv(data: bytes) -> ParsedFile:
             "angles and distances are still stored and every point recomputes.")
     if not shots and not null_points:
         errors.append("No pipe shots found in the CSV.")
-    return ParsedFile(shots, control, units, errors, warnings, job)
+    return ParsedFile(shots, control, units, errors, warnings, job, setups, setup_names)
 
 
 def control_check(control: list) -> list:
@@ -798,6 +815,110 @@ def backsight_offsets(files: list) -> dict:
     return out
 
 
+# Known ways a setup's heights get entered wrong, by how far they move every elevation.
+HEIGHT_MISTAKES = [
+    (0.518, "the instrument height method (Bottom notch vs True height on the robot)"),
+    (0.44, "the prism height method (Bottom mount vs True height on the MT1000)"),
+    (0.958, "both the instrument height method and the prism height method"),
+    (5.0, "a 5.000 ft rod height left in from another job"),
+]
+
+
+def _diagnose(dz: float) -> str:
+    for size, what in HEIGHT_MISTAKES:
+        if what and abs(abs(dz) - size) <= 0.06:
+            return f"That's about {size:.2f} ft, the size of a mix-up in {what}."
+    return ("That doesn't match a known mix-up - check the instrument height and the prism "
+            "height on that setup.")
+
+
+@dataclass
+class SetupShift:
+    source: int
+    setup: int
+    name: str            # the setup's benchmark/backsight name (has the date in it)
+    dn: float
+    de: float
+    dz: float
+    basis: str           # "backsight" or "stations"
+    note: str
+
+
+def setup_offsets(files: list, z_tol: float = 0.02, xy_tol: float = 0.10) -> list:
+    """Compare every station setup (in every uploaded file) with the first one.
+
+    Each setup puts the benchmark at 0,0,0 and shoots the same backsight stake, so the
+    backsight's elevation and position must repeat. When they don't, the instrument height
+    or setup was entered wrong and every pipe shot from that setup is off by the same amount.
+    When the setup also re-shot stations an earlier setup shot, those stations are compared
+    directly (they show the pipe shots' own error, even if only the backsight target height
+    was wrong) and used instead of the backsight when the two disagree."""
+    order = []
+    for src, f in enumerate(files):
+        used = sorted({s.setup for s in f.shots} | set(f.setups))
+        order += [(src, k) for k in used]
+    ref = next(((src, k) for src, k in order if k in files[src].setups), None)
+    if ref is None:
+        return []
+    rn, re_, rz = files[ref[0]].setups[ref[1]][1:]
+    out, done = [], {}
+
+    def station_shots(src, k):
+        by = {}
+        for s in files[src].shots:
+            if s.setup == k and s.station:
+                # Footage and side only - weld numbers get typo'd between setups.
+                by.setdefault((s.dist or 0.0, s.side if s.dist else None), []).append(s)
+        return by
+
+    def mean(xs):
+        return sum(xs) / len(xs)
+    for src, k in order:
+        mine = station_shots(src, k)
+        shift = None
+        bs = files[src].setups.get(k)
+        name = files[src].setup_names.get(k, f"setup {k + 1}")
+        if (src, k) != ref and bs is not None and math.hypot(bs[1] - rn, bs[2] - re_) <= 0.5:
+            dn, de, dz = bs[1] - rn, bs[2] - re_, bs[3] - rz
+            basis, note = "backsight", ""
+            # Stations this setup shares with setups already lined up.
+            pairs = []
+            for st_id, shots in mine.items():
+                if st_id in done:
+                    a = done[st_id]
+                    pairs.append((mean([x.n for x in shots]) - mean([x[0] for x in a]),
+                                  mean([x.e for x in shots]) - mean([x[1] for x in a]),
+                                  mean([x.z for x in shots]) - mean([x[2] for x in a])))
+            if len(pairs) >= 3:
+                med = [statistics.median(p[i] for p in pairs) for i in range(3)]
+                if abs(med[2] - dz) > 0.05:
+                    note = (f" The backsight says {dz:+.3f} ft but the {len(pairs)} stations "
+                            f"it re-shot say {med[2]:+.3f} ft, so the stations were used - "
+                            "the backsight's own target height was probably different too.")
+                    dz, basis = med[2], "stations"
+                if math.hypot(med[0] - dn, med[1] - de) > 0.05:
+                    dn, de = med[0], med[1]
+                    basis = "stations"
+            if abs(dz) <= z_tol:
+                dz = 0.0
+            if math.hypot(dn, de) <= xy_tol:
+                dn = de = 0.0
+            if dz or dn or de:
+                parts = []
+                if dz:
+                    parts.append(f"Off {dz:+.3f} ft in elevation. {_diagnose(dz)}")
+                if dn or de:
+                    parts.append(f"Off {math.hypot(dn, de):.2f} ft horizontally - the robot or "
+                                 "the backsight prism wasn't on the same spot as the first setup.")
+                shift = SetupShift(src, k, name, dn, de, dz, basis, " ".join(parts) + note)
+                out.append(shift)
+        for st_id, shots in mine.items():
+            if st_id not in done:
+                d = shift or SetupShift(src, k, name, 0, 0, 0, "", "")
+                done[st_id] = [(x.n - d.dn, x.e - d.de, x.z - d.dz) for x in shots]
+    return out
+
+
 def merge_parsed(files: list, align: bool = False) -> ParsedFile:
     """Combine several CSV exports. Jobs are cumulative, so the same shot can be in more
     than one export; exact repeats (same name and coordinates) are kept once. With
@@ -805,17 +926,22 @@ def merge_parsed(files: list, align: bool = False) -> ParsedFile:
     backsight) is shifted to match."""
     shots, control, errors, warnings, seen = [], [], [], [], set()
     units = None
-    offsets = backsight_offsets(files) if align else {}
+    shifts = {(d.source, d.setup): d for d in setup_offsets(files)} if align else {}
     for source, f in enumerate(files):
         errors += f.errors
         warnings += f.warnings
         units = units or f.units
         control += [c + (source,) for c in f.control]
-        if source in offsets:
-            for s in f.shots:
-                s.z -= offsets[source]
-            warnings.append(f"File {source + 1}'s elevations were moved {-offsets[source]:+.3f} ft "
-                            "to match file 1's setup (shared backsight).")
+        for (src, k), d in shifts.items():
+            if src != source:
+                continue
+            moved = [s for s in f.shots if s.setup == k]
+            for s in moved:
+                s.n, s.e, s.z = s.n - d.dn, s.e - d.de, s.z - d.dz
+            warnings.append(f"Setup '{d.name}': moved {len(moved)} shots by "
+                            f"{-d.dz:+.3f} ft elevation"
+                            + (f", {-d.dn:+.2f} ft N, {-d.de:+.2f} ft E" if d.dn or d.de else "")
+                            + " to match the first setup.")
         for s in f.shots:
             key = (s.profile_override, s.raw_name.strip(), round(s.n, 4), round(s.e, 4), round(s.z, 4))
             if key in seen:
@@ -971,6 +1097,27 @@ def position_layout(shots: list, profile: int, shift: float = 0.0, keep_odd: boo
             spot.dropped.append((extra, "more than 3 shots at this spot"))
         out.append(spot)
     out.sort(key=lambda sp: sp.along)
+    # With only two shots at a spot the "middle" one is just the higher one, so decide by
+    # the pipe line instead: keep the shot closer to the neighbouring spots' elevations.
+    for i, spot in enumerate(out):
+        if keep_odd or len(spot.shots) != 2 or len(spot.dropped) != 1:
+            continue
+        near = [o for o in out[max(0, i - 2):i] + out[i + 1:i + 3] if o.used]
+        if not near:
+            continue
+        xs = [o.along for o in near]
+        zs = [sum(x.z for x in o.used) / len(o.used) for o in near]
+        if len(near) >= 2 and max(xs) > min(xs):
+            mx, mz = sum(xs) / len(xs), sum(zs) / len(zs)
+            slope = sum((a - mx) * (b - mz) for a, b in zip(xs, zs)) / sum((a - mx) ** 2 for a in xs)
+            expected = mz + slope * (spot.along - mx)
+        else:
+            expected = zs[0]
+        a, b = spot.shots
+        keep, bad = (a, b) if abs(a.z - expected) <= abs(b.z - expected) else (b, a)
+        spot.used = [keep]
+        spot.dropped = [(bad, f"elevation {bad.z - keep.z:+.2f} ft off the other shot here "
+                              "and off the pipe line - wrong target height?")]
     if not any("'" not in sp.name for sp in out):
         notes.append("No shot sits on the weld itself, so there is no GW station.")
     gaps = [f"{(p.along + q.along) / 2:.1f}" for p, q in zip(out, out[1:])

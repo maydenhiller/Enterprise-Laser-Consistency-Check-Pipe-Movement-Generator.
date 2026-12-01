@@ -90,20 +90,24 @@ for i, f in enumerate(csv_files):
     else:
         pick = FROM_NUMBERS
     file_profiles.append(None if pick == FROM_NUMBERS else pick)
-offsets = engine.backsight_offsets([read_csv(f.getvalue(), engine.ENGINE_VERSION)
-                                    for f in csv_files]) if len(csv_files) > 1 else {}
+# Every station setup shoots the same benchmark (0,0,0) and backsight stake, so the
+# backsight should repeat. A setup whose backsight doesn't match the first one had its
+# instrument or prism height entered differently - flag it and line it up.
+shifts = engine.setup_offsets([read_csv(f.getvalue(), engine.ENGINE_VERSION) for f in csv_files])
 align = False
-if offsets:
-    for i, dz in offsets.items():
-        st.warning(f"{csv_files[i].name}'s setup sits {dz:+.3f} ft from {csv_files[0].name}'s: "
-                   "both shot the same backsight stake, but its elevation differs by that much. "
-                   "One setup's instrument height or backsight target height was entered "
-                   "differently, so every shot from it is off by the same amount.")
-    align = st.checkbox("Move those files' elevations to match the first file's setup",
+if shifts:
+    for d in shifts:
+        where = f"{csv_files[d.source].name}, setup '{d.name}'" if len(csv_files) > 1 \
+            else f"Setup '{d.name}'"
+        st.warning(f"**{where} doesn't match the first setup.** {d.note} Every shot from "
+                   "this setup is off by the same amount.")
+    align = st.checkbox("Line those setups up with the first setup (recommended)",
                         value=True, key="align_setups",
-                        help="Shifts every shot in the other file(s) by the backsight "
-                             "difference. The better fix is the instrument/target height on "
-                             "the data collector, then re-export.")
+                        help="Moves every shot from that setup by the difference, using the "
+                             "backsight, or the stations it re-shot when there are 3 or more. "
+                             "The setups must share the same benchmark and backsight stakes. "
+                             "To fix it at the source, correct the instrument/prism height in "
+                             "Review job and export again.")
 # A later profile shot into the same job and numbered on from Profile 0 (0117... not
 # 2001...): the block of shots carrying a coating code is split off as its own profile.
 later_profiles = []

@@ -294,3 +294,20 @@ def test_exposed_length_is_rewritten_not_kept():
     build = engine.build_profile(parsed.shots, {s.index: s.suggestion for s in parsed.shots}, 0)
     out = engine.read_workbook(engine.fill_consistency(book, build.stations, build.exposed_length))
     assert out.header["Exposed Length (ft)"] == build.exposed_length != 63.31
+
+
+def test_setup_with_wrong_instrument_height_is_flagged_and_lined_up():
+    good = ("Job:t,Version:26.10,Units:USSurveyFeet\n"
+            "bm 1,0,0,0,\nbs 1,150.00,0,-0.500,\n"
+            + "".join(f"{d}' ds gw 5000 {i:04d},{20+d:.3f},-20,{-3-0.01*d:.3f},\n"
+                      for i, d in enumerate([3, 6, 9, 12], start=1))
+            + "bm 2,0,0,0,\nbs 2,150.00,0,0.018,\n"
+            + "".join(f"{d}' ds gw 5000 {i:04d},{20+d:.3f},-20,{-3-0.01*d+0.518:.3f},\n"
+                      for i, d in enumerate([3, 6, 9, 12, 15], start=5)))
+    p = engine.parse_trimble_csv(good.encode())
+    shifts = engine.setup_offsets([p])
+    assert len(shifts) == 1 and abs(shifts[0].dz - 0.518) < 0.002
+    assert "Bottom notch" in shifts[0].note
+    m = engine.merge_parsed([p], align=True)
+    z15 = [s.z for s in m.shots if s.counter == 9][0]
+    assert abs(z15 - (-3.15)) < 0.002
