@@ -28,13 +28,15 @@ st.caption("One dig per run. Best run on site after each profile, so a 3rd round
 # Pipe surface choices, matching the As-Built builder's lists.
 EXISTING = ["Polyken Tape", "Coal Tar", "RD6 Transition Tape"]
 REPAIR = ["PROTAL-7200", "DENSO 7200", "SPC 4888", "SPC 2831", "Aquawrap"]
-SLEEVES = ["Petro Sleeve", "B Sleeve", "B Sleeve with Overlay", "Overlay", "Metal Band",
-           "RD6 with Metal Band"]
+SLEEVES = ["Petro Sleeve", "Petro Sleeve with Overlay", "B Sleeve", "B Sleeve with Overlay",
+           "Overlay", "Metal Band", "RD6 with Metal Band"]
 SURFACES = ["Bare pipe"] + EXISTING + REPAIR + SLEEVES + ["Other"]
 # Thickness filled in when a surface is picked and no thickness is typed (inches).
 # Everything else is left blank for the tech to enter.
-DEFAULT_THICK = {"Bare pipe": 0.0, "Polyken Tape": 0.0123, "B Sleeve": 0.312,
-                 "B Sleeve with Overlay": 0.624}
+DEFAULT_THICK = {"Bare pipe": 0.0, "Polyken Tape": 0.0123,
+                 "PROTAL-7200": 0.035, "DENSO 7200": 0.035,
+                 "Petro Sleeve": 0.347, "Petro Sleeve with Overlay": 0.659,
+                 "B Sleeve": 0.312, "B Sleeve with Overlay": 0.624}
 DEFAULT_SURFACE = {0: "Polyken Tape", 1: "Bare pipe", 2: "PROTAL-7200", 3: "PROTAL-7200"}
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
@@ -404,8 +406,8 @@ for p, tab in zip(profiles, tabs):
                     help="Largest difference between this station's shots. Limit 0.20 in."),
             })
         st.caption("Both shots at a station share one entry - the workbook copies #1's notes "
-                   "and thickness to #2 and #3. Bare pipe is always 0; Polyken Tape fills in "
-                   "0.0123, B Sleeve 0.312 and B Sleeve with Overlay 0.624 when no thickness is typed; every other surface is left blank. If you "
+                   "and thickness to #2 and #3. Bare pipe is always 0; Polyken Tape, 7200, Petro Sleeve and "
+                   "B Sleeve (with or without Overlay) fill in their standard thickness when none is typed; every other surface is left blank. If you "
                    "change a station's surface here, a default thickness changes with it.")
         no_thick = []
         for s, row0, (_, r) in zip(build.stations, rows, table.iterrows()):
